@@ -64,6 +64,7 @@ export interface ModelConstants {
   unknown_age_days: number;
   diversity_limit: number;
   diversity_penalty: number;
+  fallback_discount: number;
   min_category_peers: number;
   min_sector_peers: number;
 }
@@ -79,6 +80,7 @@ export const MODEL: ModelConstants = {
   unknown_age_days: 365,
   diversity_limit: 2,
   diversity_penalty: 0.84,
+  fallback_discount: 0.4,
   min_category_peers: 2,
   min_sector_peers: 4,
 };
@@ -105,12 +107,13 @@ export interface BoardRow {
   listed_at: string | null;
   gecko_id: string | null;
   symbol: string | null;
-  token_status: 'pre-token';
+  token_status: 'pre-token' | 'traded';
   age_days: number | null;
   implied_value_usd: number;
   expected_value_usd: number;
   fdv_usd: number;
   odds: number;
+  selection_multiplier: number;
   value_source: ValueSource;
   sector: string;
   benchmark_usd: number;
@@ -125,7 +128,7 @@ export interface BoardRow {
     growth_pct: number;
     age_days: number | null;
   };
-  farm_steps: FarmStep[];
+  farm_steps: string[];
 }
 
 /** A row as the dashboard reads it. */
@@ -149,6 +152,8 @@ export interface RadarRow {
   clamped: boolean;
   growth_multiplier: number;
   maturity_multiplier: number;
+  token_status: 'pre-token' | 'traded';
+  selection_multiplier: number;
   farm_steps: FarmStep[];
 }
 
@@ -453,6 +458,16 @@ export function stepText(step: FarmStep): string {
   return s;
 }
 
+/** A board row's farm steps as plain strings: the gate reads board.json and wants 3..12 lines of 20..600 characters. */
+export function boardSteps(p: SnapshotProtocol, age: number | null): string[] {
+  return farmSteps(p, age).map((step) => {
+    let line = `${step.text} — cost: ${step.cost}; time: ${step.time}.`;
+    if (line.length < 20) line = `${line} (before the token)`;
+    if (line.length > 600) line = `${line.slice(0, 599)}…`;
+    return line;
+  });
+}
+
 /** One scored row before ranking. */
 interface Scored {
   p: SnapshotProtocol;
@@ -465,6 +480,7 @@ interface Scored {
   odds: number;
   ev: number;
   penalty: number;
+  fallback: number;
   clamped: boolean;
   growthPct: number;
   growth: number;
@@ -501,6 +517,7 @@ function scoreProtocol(p: SnapshotProtocol, snapshot: Snapshot, tables: { byCate
     odds,
     ev: fdv * odds,
     penalty: 1,
+    fallback: tier.source === 'global' ? model.fallback_discount : 1,
     clamped: clampedFdv !== Math.round(rawFdv),
     growthPct,
     growth,
@@ -533,7 +550,7 @@ function spreadEqualValues(scored: Scored[]): void {
 function orderWithDiversity(scored: Scored[], model: ModelConstants): Scored[] {
   let ordered: Scored[] = [];
   for (let attempt = 0; attempt < 60; attempt += 1) {
-    ordered = [...scored].sort((a, b) => b.ev * b.penalty - a.ev * a.penalty || bySlugOrder(sha(a.p.slug), sha(b.p.slug)));
+    ordered = [...scored].sort((a, b) => b.ev * b.penalty * b.fallback - a.ev * a.penalty * a.fallback || bySlugOrder(sha(a.p.slug), sha(b.p.slug)));
     const counts = new Map<string, number>();
     const crowded: Scored[] = [];
     for (const row of ordered.slice(0, 20)) {
@@ -600,9 +617,15 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   spreadEqualValues(scored);
   const ordered = orderWithDiversity(scored, model);
 
-  const floored = ordered.map((row) => ({ row, value: Math.max(1, Math.round(row.ev)) }));
+  const floored = ordered.map((row) => {
+    const pre = isPreToken(row.p);
+    const ev = row.ev * row.penalty * row.fallback;
+    const value = pre ? Math.max(1, Math.round(ev), Math.round(0.25 * row.p.tvl_usd)) : Math.max(1, Math.round(row.p.mcap_usd ?? row.fdv));
+    return { row, pre, ev, value };
+  });
+  floored.sort((a, b) => b.value - a.value);
   let previous = Number.POSITIVE_INFINITY;
-  return floored.map(({ row, value }, index) => {
+  return floored.map(({ row, pre, ev, value }, index) => {
     let implied = Math.max(1, value);
     if (implied >= previous) implied = Math.max(1, previous - 1);
     previous = implied;
@@ -618,12 +641,13 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       listed_at: row.p.listed_at,
       gecko_id: row.p.gecko_id,
       symbol: row.p.symbol,
-      token_status: 'pre-token',
+      token_status: pre ? 'pre-token' : 'traded',
       age_days: row.age,
       implied_value_usd: implied,
-      expected_value_usd: row.ev,
+      expected_value_usd: ev,
       fdv_usd: row.fdv,
       odds: row.odds,
+      selection_multiplier: row.penalty * row.fallback,
       value_source: row.source,
       sector: row.sector,
       benchmark_usd: row.benchmark,
@@ -638,7 +662,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
         growth_pct: round4(row.growthPct),
         age_days: row.age,
       },
-      farm_steps: farmSteps(row.p, row.age),
+      farm_steps: boardSteps(row.p, row.age),
     };
   });
 }
@@ -775,6 +799,8 @@ export function radarRow(row: BoardRow): RadarRow {
     clamped: row.clamped,
     growth_multiplier: row.growth_multiplier,
     maturity_multiplier: row.maturity_multiplier,
+    token_status: row.token_status,
+    selection_multiplier: row.selection_multiplier,
     farm_steps: farmSteps(
       {
         slug: row.slug,
@@ -902,7 +928,8 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (!Number.isSafeInteger(row.implied_value_usd) || row.implied_value_usd <= 0) return `${row.slug} has implied value ${row.implied_value_usd}`;
     if (!Number.isFinite(row.implied_value_usd) || row.implied_value_usd > 1e14) return `${row.slug} has an implied value above 1e14`;
     if (row.farm_steps.length < 3 || row.farm_steps.length > 12) return `${row.slug} has ${row.farm_steps.length} farm steps`;
-    for (const step of row.farm_steps) if (step.text.trim().length < 20 || step.text.trim().length > 600) return `${row.slug} has a farm step of ${step.text.trim().length} characters`;
+    for (const step of row.farm_steps) if (typeof step !== 'string' || step.trim().length < 20 || step.trim().length > 600) return `${row.slug} has a farm step that is not a 20..600 character string`;
+    if (Math.abs((row.fdv_usd * row.odds * row.selection_multiplier - row.expected_value_usd) / row.expected_value_usd) > 1e-9) return `${row.slug} has an expected value that does not equal fdv x odds x selection_multiplier`;
   }
   const distinct = board.filter((row) => row.sector !== undefined).length;
   if (distinct === 0) return 'no row names its value source tier';
