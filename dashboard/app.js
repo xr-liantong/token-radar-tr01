@@ -44,6 +44,13 @@
     return exactUsd.format(n);
   }
   function exact(n) { return n === null || n === undefined || !isFinite(n) ? 'n/a' : exactUsd.format(n); }
+  // The 80% band the fit publishes, as a pair of dollars; nothing is drawn when either end is missing.
+  function band(row) {
+    var lo = Number(row.band_low_usd), hi = Number(row.band_high_usd);
+    if (row.band_low_usd === null || row.band_low_usd === undefined || row.band_high_usd === null || row.band_high_usd === undefined) return null;
+    if (!isFinite(lo) || !isFinite(hi) || lo <= 0 || hi <= 0) return null;
+    return { low: exact(lo), high: exact(hi), text: exact(lo) + ' \u2013 ' + exact(hi) };
+  }
   function pct(n, digits) {
     if (n === null || n === undefined || !isFinite(n)) return 'n/a';
     return (n > 0 ? '+' : '') + n.toFixed(digits === undefined ? 1 : digits) + '%';
@@ -250,7 +257,26 @@
         el('dd', null, v, cap ? el('span', { class: 'cap', text: cap }) : null)
       ));
     }
-    stat('Brier, blind test', blind(M.brier), 'prior ' + blind(M.brier_prior) + ' · lower is better');
+    stat('Brier, launch odds vs prior', blind(M.brier), 'prior ' + blind(M.brier_prior) + ' · lower is better');
+    function num(x) {
+      var n = Number(x);
+      return x === null || x === undefined || x === '' || !isFinite(n) ? null : n;
+    }
+    // Two lines of calibration: the fitted line, and how it did when each traded record was held out.
+    function calibration() {
+      var lines = [];
+      var scaling = num(M.fit_scaling_usd), exponent = num(M.fit_exponent), traded = num(M.n_traded);
+      if (scaling !== null && exponent !== null && traded !== null) {
+        var exp = exponent.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+        lines.push('Fitted on the ' + plain.format(traded) + ' protocols that already trade: fdv = $' + plain.format(Math.round(scaling)) + ' x tvl^' + exp);
+      }
+      var miss = num(M.loo_miss_multiple), base = num(M.baseline_miss_multiple), gain = num(M.loo_improvement);
+      if (miss !== null && base !== null && gain !== null) {
+        lines.push('Held out, leave one out: the median miss is ' + miss.toFixed(1) + 'x; pricing everything at the traded median misses ' + base.toFixed(1) + 'x, so the fit is ' + gain.toFixed(2) + 'x better');
+      }
+      if (!lines.length) return null;
+      return el('div', { class: 'calibration' }, lines.map(function (text) { return el('p', null, text); }));
+    }
     stat('R², held-out', blind(M.r2_holdout), 'out-of-sample');
     stat('R², train', blind(M.r2_train));
     stat('n traded', M.n_traded === null || M.n_traded === undefined ? 'not measured' : plain.format(M.n_traded), 'with a token in the snapshot');
@@ -265,6 +291,7 @@
         el('span', { class: 'tag', text: 'method · ' + (D.model_version || 'v') })
       ),
       el('div', { class: 'formula', text: M.formula || 'The model did not state its formula.' }),
+      calibration(),
       el('p', { class: 'small', text: (M.odds_model ? 'Odds: ' + M.odds_model + '.' : '') }),
       M.farm_basis ? el('p', { class: 'small', text: 'Hourly net: ' + M.farm_basis + '.' }) : null,
       el('div', { class: 'levels' },
@@ -306,7 +333,7 @@
     }
     var clamped = 0;
     D.rows.forEach(function (r) { if (r.clamped === true) clamped++; });
-    if (clamped) chips.push(fact('clamped ' + plain.format(clamped), 'Rows whose token FDV was held inside the peer band instead of taking the raw median.'));
+    if (clamped) chips.push(fact('clamped ' + plain.format(clamped) + ' of ' + plain.format(ranked), 'Rows whose token FDV was held inside the peer band instead of taking the raw median.'));
     var order = ['category', 'sector', 'global'];
     var keys = Object.keys(L || {});
     keys.sort(function (a, b) { return (order.indexOf(a) + 1 || 9) - (order.indexOf(b) + 1 || 9); });
@@ -418,8 +445,11 @@
       el('td', { class: 'num', text: usd(r.fdv_usd) }),
       el('td', { class: 'num', text: odds(r.odds) }),
       el('td', { class: 'num' }, el('div', { class: 'ev' },
-        el('b', { text: usd(r.implied_value_usd) }),
-        el('span', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(2, Math.round((r.implied_value_usd / top) * 100)) + '%' }))
+        el('div', { class: 'ev-top' },
+          el('b', { text: usd(r.implied_value_usd) }),
+          el('span', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(2, Math.round((r.implied_value_usd / top) * 100)) + '%' }))
+        ),
+        band(r) ? el('span', { class: 'range', text: 'range ' + band(r).text, title: 'The middle 80% of what the fit predicts for this record: a central estimate with its spread, not a price.' }) : null
       )),
       el('td', { class: 'num netc', title: 'Net per hour, once the farm costs and the hours are counted', text: perHour(netOf(r)) }),
       el('td', null, el('span', { class: 'chip' + (r.value_source === 'category' ? ' on' : ''), text: String(r.value_source) }))
@@ -561,9 +591,11 @@
         kvRow('Est. token FDV', exact(row.fdv_usd) + (row.clamped ? ' · clamped to the peer band' : '')),
         kvRow('Launch odds', odds(row.odds)),
         kvRow('Implied value', exact(row.implied_value_usd)),
+        band(row) ? kvRow('80% band', band(row).text) : null,
         row.band_p25_usd === null || row.band_p25_usd === undefined ? null : kvRow('Peer band, 25th percentile', exact(row.band_p25_usd))
       ),
       el('p', { class: 'sub', text: basisText(row) + (row.benchmark_usd === null || row.benchmark_usd === undefined ? '' : ' Peer benchmark: ' + exact(row.benchmark_usd) + ' of market cap, scaled by TVL.') }),
+      band(row) ? el('p', { class: 'sub', text: 'The implied value is the fit’s central estimate for this record; four in five of its misses on the traded protocols land inside that 80% band. It is a spread around a model, not a price.' }) : null,
       arithmetic
     );
   }

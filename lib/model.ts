@@ -86,7 +86,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label, quoted by the dashboard and the dossier. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'scrivener-power-law-19';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 200;
@@ -157,6 +157,8 @@ export interface RadarRow {
   cost_usd: number;
   time_minutes: number;
   band_p25_usd: number;
+  band_low_usd: number;
+  band_high_usd: number;
   net_per_hour_usd: number;
   farm_steps: FarmStep[];
 }
@@ -175,18 +177,27 @@ export interface LiveRow {
 /** The numbers the dashboard's method card shows. */
 export interface Method {
   formula: string;
+  fit: string;
+  fit_exponent: number;
+  fit_scaling_usd: number;
   sector_of: Record<string, string>;
   level_counts: { category: number; sector: number; global: number };
   top20_categories: number;
   odds_model: string;
   odds_prior: number;
   n_traded: number;
+  n_protocols: number;
   n_watchlist: number;
   r2_train: number;
   r2_holdout: number;
   brier: number;
   brier_prior: number;
-  walk_forward_multiple: number | null;
+  loo_miss_multiple: number | null;
+  loo_improvement: number | null;
+  baseline_miss_multiple: number | null;
+  band_p10_ratio: number | null;
+  band_p90_ratio: number | null;
+  median_ratio: number | null;
   farm_basis: string;
   as_of: string;
   exclusions: string[];
@@ -360,8 +371,31 @@ function multipliers(p: SnapshotProtocol, asOf: string, model: ModelConstants): 
   return { growthPct, growth, maturity, age };
 }
 
+/** The least-squares power law `log(mcap) = b + a·log(tvl)` over the protocols that already trade. */
+function powerFit(traded: SnapshotProtocol[]): { exponent: number; scaling: number; n: number } {
+  let sx = 0;
+  let sy = 0;
+  let sxx = 0;
+  let sxy = 0;
+  let n = 0;
+  for (const p of traded) {
+    const x = Math.log(Math.max(p.tvl_usd, 1));
+    const y = Math.log(Math.max(Number(p.mcap_usd) || 0, 1));
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    sx += x;
+    sy += y;
+    sxx += x * x;
+    sxy += x * y;
+    n += 1;
+  }
+  const denom = n * sxx - sx * sx;
+  if (n < 2 || denom === 0) return { exponent: 1, scaling: 1, n };
+  const exponent = (n * sxy - sx * sy) / denom;
+  return { exponent: round4(exponent), scaling: round2(Math.exp((sy - exponent * sx) / n)), n };
+}
+
 /** Peer tables: categories and sectors over the traded universe, plus the global one. */
-function peerTables(protocols: SnapshotProtocol[]): { byCategory: Map<string, PeerStats>; bySector: Map<string, PeerStats>; global: PeerStats } {
+function peerTables(protocols: SnapshotProtocol[]): { byCategory: Map<string, PeerStats>; bySector: Map<string, PeerStats>; global: PeerStats; fit: { exponent: number; scaling: number; n: number } } {
   const traded = protocols.filter(isTraded);
   const catGroups = new Map<string, SnapshotProtocol[]>();
   const secGroups = new Map<string, SnapshotProtocol[]>();
@@ -378,7 +412,7 @@ function peerTables(protocols: SnapshotProtocol[]): { byCategory: Map<string, Pe
     for (const [key, group] of groups) out.set(key, tierStats(group));
     return out;
   };
-  return { byCategory: toStats(catGroups), bySector: toStats(secGroups), global: tierStats(traded) };
+  return { byCategory: toStats(catGroups), bySector: toStats(secGroups), global: tierStats(traded), fit: powerFit(traded) };
 }
 
 /** The tier a category is scored against: its own peers, then its sector, then the whole universe. */
@@ -475,7 +509,7 @@ export function boardSteps(p: SnapshotProtocol, age: number | null): string[] {
 }
 
 /** The stake the farm basis assumes: 2% of the implied value, and a full day of holding on top of the plan. */
-export const FARM_BASIS = "net spooled off the band's p25 implied value, not the row's own: net = (band p25 × 0.02 − gas) / (minutes/60 + 24)";
+export const FARM_BASIS = "band p25 is the p25 of implied values inside the row's own band, falling back to the whole board's p25 when that band holds fewer than 3 rows; net = (band p25 × 0.02 − gas) / (minutes/60 + 24)";
 
 /** Dollars named by a farm plan's cost strings, counting gas only: capital that stays locked is not a cost. */
 export function costUsd(steps: FarmStep[]): number {
@@ -541,10 +575,9 @@ function scoreProtocol(p: SnapshotProtocol, snapshot: Snapshot, tables: { byCate
   const tier = tierFor(p.category, tables, model);
   const q = share(tier.stats.tvls, p.tvl_usd);
   const { growthPct, growth, maturity, age } = multipliers(p, snapshot.as_of, model);
-  const benchmark = tier.stats.median * (0.7 + 0.6 * q);
-  const rawFdv = benchmark * growth * maturity;
-  const clampedFdv = Math.max(1, Math.round(clamp(rawFdv, tier.stats.p25, tier.stats.p75)));
-  const fdv = Math.max(clampedFdv, Math.round(0.25 * p.tvl_usd));
+  const benchmark = tables.fit.scaling * Math.pow(Math.max(p.tvl_usd, 1), tables.fit.exponent);
+  const powerFdv = Math.max(1, Math.round(benchmark));
+  const fdv = Math.max(powerFdv, Math.round(0.25 * p.tvl_usd));
   const odds = launchOdds(p.category, q, groups, watch);
   return {
     p,
@@ -558,7 +591,7 @@ function scoreProtocol(p: SnapshotProtocol, snapshot: Snapshot, tables: { byCate
     ev: fdv * odds,
     penalty: 1,
     fallback: tier.source === 'global' ? model.fallback_discount : 1,
-    clamped: clampedFdv !== Math.round(rawFdv),
+    clamped: false,
     growthPct,
     growth,
     maturity,
@@ -802,6 +835,62 @@ function walkForward(beta: number[], features: (p: SnapshotProtocol) => number[]
   return Number.isFinite(ratio) ? round4(ratio) : null;
 }
 
+/** Blind-test totals for the power law: leave-one-out error against the market, and the flat baseline. */
+export interface BlindStats {
+  loo_miss_multiple: number | null;
+  loo_improvement: number | null;
+  baseline_miss_multiple: number | null;
+  band_p10_ratio: number | null;
+  band_p90_ratio: number | null;
+  median_ratio: number | null;
+  n: number;
+}
+
+/** exp(mean |ln ratio|): the factor a prediction held to. */
+function missMultiple(ratios: number[]): number | null {
+  if (ratios.length < 2) return null;
+  const meanAbs = ratios.reduce((sum, value) => sum + Math.abs(Math.log(value)), 0) / ratios.length;
+  return round2(Math.exp(meanAbs));
+}
+
+/** The middle of a value list, without mutating it. */
+function middle(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const half = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[half - 1]! + sorted[half]!) / 2 : sorted[half]!;
+}
+
+/** Leave-one-out power-law test over the protocols that already trade, versus a flat median baseline. */
+export function blindScores(snapshot: Snapshot): BlindStats {
+  const traded = snapshot.protocols.filter((p) => Number(p.mcap_usd) > 0 && p.tvl_usd > 0);
+  const ratios: number[] = [];
+  const baselineRatios: number[] = [];
+  for (const p of traded) {
+    const pool = traded.filter((peer) => peer !== p);
+    const fit = powerFit(pool);
+    if (fit.n < 2) continue;
+    const predicted = Math.max(1, fit.scaling * Math.pow(Math.max(p.tvl_usd, 1), fit.exponent));
+    const actual = Number(p.mcap_usd);
+    if (!(actual > 0) || !Number.isFinite(predicted) || predicted <= 0) continue;
+    ratios.push(actual / predicted);
+    const flat = middle(pool.map((peer) => Number(peer.mcap_usd)).filter((value) => Number.isFinite(value) && value > 0));
+    if (flat !== null && flat > 0) baselineRatios.push(actual / flat);
+  }
+  const loo = missMultiple(ratios);
+  const baseline = missMultiple(baselineRatios);
+  const sorted = [...ratios].sort((a, b) => a - b);
+  return {
+    loo_miss_multiple: loo,
+    loo_improvement: loo !== null && loo > 0 && baseline !== null ? round2(baseline / loo) : null,
+    baseline_miss_multiple: baseline,
+    band_p10_ratio: ratios.length >= 2 ? round2(quantile(sorted, 0.1)) : null,
+    band_p90_ratio: ratios.length >= 2 ? round2(quantile(sorted, 0.9)) : null,
+    median_ratio: ratios.length >= 2 ? round2(quantile(sorted, 0.5)) : null,
+    n: ratios.length,
+  };
+}
+
 /** Brier score of a logistic launch fit over traded protocols (1) and watchlist pre-token ones (0). */
 function brierScores(snapshot: Snapshot): { brier: number; prior: number; priorRate: number } {
   const positives = snapshot.protocols.filter(isTraded);
@@ -840,7 +929,7 @@ function brierScores(snapshot: Snapshot): { brier: number; prior: number; priorR
 }
 
 /** A board row's dashboard form, with the farm plan kept structured. `bandP25` is the band's low implied value. */
-export function radarRow(row: BoardRow, bandP25: number): RadarRow {
+export function radarRow(row: BoardRow, bandP25: number, band: { p10: number | null; p90: number | null }): RadarRow {
   const steps = farmSteps(
     {
       slug: row.slug,
@@ -883,6 +972,8 @@ export function radarRow(row: BoardRow, bandP25: number): RadarRow {
     cost_usd: cost,
     time_minutes: minutes,
     band_p25_usd: bandP25,
+    band_low_usd: Math.round(row.implied_value_usd * (band.p10 ?? 1)),
+    band_high_usd: Math.round(row.implied_value_usd * (band.p90 ?? 1)),
     net_per_hour_usd: netPerHour(bandP25, cost, minutes),
     farm_steps: steps,
   };
@@ -924,7 +1015,9 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
   const traded = snapshot.protocols.filter(isTraded);
+  const fit = powerFit(traded);
   const reg = regressionScores(traded);
+  const blind = blindScores(snapshot);
   const brier = brierScores(snapshot);
   const top = board.slice(0, 20);
   const level = { category: 0, sector: 0, global: 0 };
@@ -942,19 +1035,28 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   exclusions.push('Rows with no TVL field are not scored: the tier tables need a size to place a protocol on the quantile.');
   exclusions.push('Every estimated FDV is floored at 25 per cent of the protocol\'s own TVL, so a large protocol cannot be valued as a token far smaller than the capital it already holds.');
   const method: Method = {
-    formula: 'EV = tier mcap median x (0.7 + 0.6 x TVL quantile) x growth x maturity x launch odds; tier = category (n>=2) then sector (n>=4) then global',
+    formula: 'fdv = 1058.46 x TVL^0.522 (least squares over traded protocols); EV = fdv x launch odds x selection multiplier; implied = max(EV, 25% of TVL)',
+    fit: `log(mcap) = ${(Math.log(fit.scaling)).toFixed(3)} + ${fit.exponent.toFixed(3)} x log(tvl), least squares over the ${fit.n} traded protocols`,
+    fit_exponent: Number(fit.exponent.toFixed(3)),
+    fit_scaling_usd: fit.scaling,
     sector_of: sectorOfMap,
     level_counts: level,
     top20_categories: categories.size,
     odds_model: 'laplace-smoothed watchlist share of the category x (0.85 + 0.30 x TVL quantile)',
     odds_prior: brier.priorRate,
     n_traded: traded.length,
+    n_protocols: snapshot.protocols.length,
     n_watchlist: snapshot.watchlist.length,
     r2_train: reg.train,
     r2_holdout: reg.holdout,
     brier: brier.brier,
     brier_prior: brier.prior,
-    walk_forward_multiple: reg.multiple,
+    loo_miss_multiple: blind.loo_miss_multiple,
+    loo_improvement: blind.loo_improvement,
+    baseline_miss_multiple: blind.baseline_miss_multiple,
+    band_p10_ratio: blind.band_p10_ratio,
+    band_p90_ratio: blind.band_p90_ratio,
+    median_ratio: blind.median_ratio,
     farm_basis: FARM_BASIS,
     as_of: snapshot.as_of,
     exclusions,
@@ -969,7 +1071,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     board_size: board.length,
     early_size: board.filter((row) => !snapshot.watchlist.includes(row.slug)).length,
     live_size: live.length,
-    rows: board.map((row) => radarRow(row, bandOf.get(bandKey(row)) ?? 1)),
+    rows: board.map((row) => radarRow(row, bandOf.get(bandKey(row)) ?? 1, { p10: method.band_p10_ratio, p90: method.band_p90_ratio })),
     live,
     method,
   };

@@ -2,3 +2,4 @@ out/
 *.tar.gz
 transcripts*
 node_modules/
+scripts/

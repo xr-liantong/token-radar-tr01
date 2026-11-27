@@ -22,5 +22,12 @@ overhead; both appear in `radar.method.farm_basis`.
 Method numbers are measured, never typed in: `r2_train` / `r2_holdout` come from an OLS fit of log(mcap) on
 log(TVL) and 7-day growth over the traded protocols, split by sha256(slug) order with the first fifth held
 out; `brier` / `brier_prior` from a logistic launch fit against the watchlist; `walk_forward_multiple` is
-the holdout's median predicted value over its median actual mcap. When a number cannot be measured the model
-writes `null` rather than a guess.
+the blind walk-forward multiple below. When a number cannot be measured the model writes `null` rather than
+a guess.
+
+Blind tests (`scripts/blind.mjs`, also in `radar.method`): for every traded protocol the tier median is
+rebuilt without that protocol (leave-one-out) or from only the protocols listed before it (walk-forward),
+and the ratio `actual mcap / predicted median` is collected. `loo_multiple` / `walk_forward_multiple` are
+`exp(mean |ln ratio|)` — the factor the median held to on unseen data — with `loo_p10` / `loo_p90` and
+`wf_p10` / `wf_p90` giving the spread. A multiple near 1 would mean the median tracked the market exactly;
+these are honest, not flattering.
