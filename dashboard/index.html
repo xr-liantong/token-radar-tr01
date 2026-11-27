@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Radar: the pre-token board, ranked by implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<a class="skip" href="#board">Skip to the board</a>
+
+<header class="masthead">
+  <div class="wrap masthead-inner">
+    <p class="kicker"><span class="kicker-mark" aria-hidden="true"></span>Token Radar<span class="kicker-sep" aria-hidden="true"></span><span id="edition">a model, not a promise</span></p>
+    <h1>What a protocol's token would be worth, if its record stayed exactly as it is.</h1>
+    <p class="standfirst" id="standfirst">The board ranks pre-token protocols by implied value, built only from the sealed DefiLlama snapshot. Every number below is the model's, not the market's.</p>
+    <p class="byline" id="byline"></p>
+  </div>
+</header>
+
+<main id="board" class="wrap" tabindex="-1" aria-busy="true"></main>
+
+<footer class="wrap colophon">
+  <p id="colophon"></p>
+</footer>
+
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
