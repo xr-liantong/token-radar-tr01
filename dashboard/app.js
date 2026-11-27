@@ -57,6 +57,56 @@
     return Math.max(0, Math.round(days)) + 'd';
   }
 
+  // ---------- farm economics: only fields the snapshot carries, never a guess ----------
+  function firstOf() {
+    for (var i = 0; i < arguments.length; i++) {
+      var v = arguments[i];
+      if (v !== null && v !== undefined && v !== '') return v;
+    }
+    return undefined;
+  }
+  function pick(obj, names) {
+    if (!obj) return undefined;
+    for (var i = 0; i < names.length; i++) {
+      var v = obj[names[i]];
+      if (v !== null && v !== undefined && v !== '') return v;
+    }
+    return undefined;
+  }
+  function netOf(row) {
+    return firstOf(
+      pick(row, ['net_per_hour_usd', 'net_usd_per_hour', 'net_per_hour']),
+      pick(row.plan || row.farm, ['net_per_hour_usd', 'net_usd_per_hour'])
+    );
+  }
+  function costOf(row) {
+    return firstOf(
+      pick(row, ['farm_cost_usd', 'cost_usd', 'farm_cost']),
+      pick(row.plan || row.farm, ['cost_usd', 'cost'])
+    );
+  }
+  function hoursOf(row) {
+    var h = firstOf(
+      pick(row, ['farm_hours', 'hours', 'farm_time_hours']),
+      pick(row.plan || row.farm, ['hours', 'time_hours'])
+    );
+    if (h !== undefined) return Number(h);
+    var m = firstOf(pick(row, ['time_minutes', 'farm_minutes']), pick(row.plan || row.farm, ['minutes']));
+    return m === undefined ? undefined : Number(m) / 60;
+  }
+  function perHour(n) {
+    if (n === null || n === undefined || !isFinite(n)) return '—';
+    var abs = Math.abs(n);
+    var body = abs >= 1000 ? Math.round(abs / 1000) + 'K' : abs >= 100 ? String(Math.round(abs)) : abs.toFixed(1);
+    return (n < 0 ? '-$' : '$') + body + '/hr';
+  }
+  function hours(n) {
+    if (n === null || n === undefined || !isFinite(n)) return '—';
+    if (n < 1) return Math.round(n * 60) + ' min';
+    if (n >= 48) return Math.round(n / 24) + ' d';
+    return (n < 10 ? n.toFixed(1) : String(Math.round(n))) + ' h';
+  }
+
   // ---------- tiny DOM helper ----------
   function el(tag, attrs) {
     var node = document.createElement(tag);
@@ -124,9 +174,10 @@
     { key: 'fdv', label: 'Est. token FDV', num: true, value: function (r) { return r.fdv_usd; } },
     { key: 'odds', label: 'Odds', num: true, value: function (r) { return r.odds; } },
     { key: 'ev', label: 'Implied value', num: true, value: function (r) { return r.implied_value_usd; } },
+    { key: 'net', label: 'Net /hr', num: true, value: function (r) { var n = netOf(r); return n === undefined ? null : Number(n); } },
     { key: 'source', label: 'Basis', num: false, value: function (r) { return String(r.value_source); } }
   ];
-  var DESC_FIRST = { rank: false, name: false, tvl: true, change: true, age: true, fdv: true, odds: true, ev: true, source: false };
+  var DESC_FIRST = { rank: false, name: false, tvl: true, change: true, age: true, fdv: true, odds: true, ev: true, net: true, source: false };
 
   function byKey(key) { return COLS.filter(function (c) { return c.key === key; })[0] || COLS[0]; }
 
@@ -186,19 +237,26 @@
   // ---------- the model, stated once ----------
   function methodCard() {
     var counts = Object.keys(L).map(function (k) { return k + ' ' + plain.format(L[k]); }).join(' · ');
-    var side = el('div', { class: 'note-side' }, el('h3', { text: 'How well it holds up' }));
-    function stat(k, v) {
+    var side = el('div', { class: 'note-side' },
+      el('h3', { text: 'How well it holds up' }),
+      el('p', { class: 'side-sub', text: 'Held-out means the model was scored on protocols it never saw while fitting.' })
+    );
+    function blind(n) {
+      return n === null || n === undefined || !isFinite(n) ? 'not measured' : n.toFixed(3);
+    }
+    function stat(k, v, cap) {
       side.appendChild(el('dl', { class: 'stat' },
         el('dt', { text: k }),
-        el('dd', null, v)
+        el('dd', null, v, cap ? el('span', { class: 'cap', text: cap }) : null)
       ));
     }
-    stat('Watchlist protocols', plain.format(M.n_watchlist === undefined ? D.watchlist_size : M.n_watchlist));
-    stat('With a token in the snapshot', plain.format(M.n_traded));
-    stat('R², train / holdout', ratio(M.r2_train) + ' / ' + ratio(M.r2_holdout));
-    stat('Brier, model / prior', ratio(M.brier) + ' / ' + ratio(M.brier_prior));
-    stat('Prior launch rate', M.odds_prior === null || M.odds_prior === undefined ? 'n/a' : odds(M.odds_prior));
-    stat('As of', M.as_of || D.as_of || 'n/a');
+    stat('Brier, blind test', blind(M.brier), 'prior ' + blind(M.brier_prior) + ' · lower is better');
+    stat('R², held-out', blind(M.r2_holdout), 'out-of-sample');
+    stat('R², train', blind(M.r2_train));
+    stat('n traded', M.n_traded === null || M.n_traded === undefined ? 'not measured' : plain.format(M.n_traded), 'with a token in the snapshot');
+    stat('Watchlist protocols', M.n_watchlist === null || M.n_watchlist === undefined ? plain.format(D.watchlist_size) : plain.format(M.n_watchlist));
+    stat('Prior launch rate', M.odds_prior === null || M.odds_prior === undefined ? 'not measured' : odds(M.odds_prior));
+    stat('As of', M.as_of || D.as_of || 'not measured');
 
     var exclusions = Array.isArray(M.exclusions) ? M.exclusions : [];
     var main = el('div', { class: 'note-main' },
@@ -208,6 +266,7 @@
       ),
       el('div', { class: 'formula', text: M.formula || 'The model did not state its formula.' }),
       el('p', { class: 'small', text: (M.odds_model ? 'Odds: ' + M.odds_model + '.' : '') }),
+      M.farm_basis ? el('p', { class: 'small', text: 'Hourly net: ' + M.farm_basis + '.' }) : null,
       el('div', { class: 'levels' },
         el('span', null, 'Top 20 by level: ', el('b', { text: counts || 'n/a' })),
         el('span', null, 'distinct categories: ', el('b', { text: plain.format(M.top20_categories) }))
@@ -221,6 +280,46 @@
     );
     var aside = side;
     return el('section', { class: 'note', 'aria-label': 'The valuation model' }, main, aside);
+  }
+
+  // ---------- the integrity strip: what this board is made of ----------
+  function fact(text, title) {
+    return el('span', { class: 'ifact', title: title, text: text });
+  }
+  function integrityStrip() {
+    var chips = [];
+    var asOf = M.as_of || D.as_of;
+    if (asOf) chips.push(fact('Snapshot ' + asOf, 'The sealed snapshot every number on this page is computed from.'));
+    var ranked = D.board_size || D.rows.length;
+    var total = firstOf(
+      pick(D, ['n_protocols', 'protocol_count', 'pool_size', 'universe_size', 'n_total', 'snapshot_size']),
+      pick(M, ['n_protocols', 'n_total', 'pool_size'])
+    );
+    if (ranked) {
+      chips.push(fact(total ? plain.format(ranked) + ' ranked of ' + plain.format(total) : plain.format(ranked) + ' ranked',
+        total ? 'Ranked by implied value, out of every protocol in the snapshot.' : 'Ranked by implied value.'));
+    }
+    var den = D.watchlist_size;
+    if (den) {
+      var num = M.n_watchlist === null || M.n_watchlist === undefined ? den : M.n_watchlist;
+      chips.push(fact('watchlist ' + plain.format(num) + '/' + plain.format(den), 'Watchlist protocols carried into the board, all of them.'));
+    }
+    var clamped = 0;
+    D.rows.forEach(function (r) { if (r.clamped === true) clamped++; });
+    if (clamped) chips.push(fact('clamped ' + plain.format(clamped), 'Rows whose token FDV was held inside the peer band instead of taking the raw median.'));
+    var order = ['category', 'sector', 'global'];
+    var keys = Object.keys(L || {});
+    keys.sort(function (a, b) { return (order.indexOf(a) + 1 || 9) - (order.indexOf(b) + 1 || 9); });
+    if (keys.length) {
+      chips.push(fact('tier split ' + keys.map(function (k) { return k + ' ' + plain.format(L[k]); }).join(' / '),
+        'Where each row’s peer benchmark came from: its category, its sector, or the whole snapshot.'));
+    }
+    if (M.top20_categories !== null && M.top20_categories !== undefined) {
+      chips.push(fact(plain.format(M.top20_categories) + ' categories in the head', 'Distinct categories among the top 20 rows by implied value.'));
+    }
+    if (!chips.length) return null;
+    return el('div', { class: 'integrity', 'aria-label': 'What this board is built from' },
+      el('span', { class: 'integrity-tag', text: 'Integrity' }), chips);
   }
 
   // ---------- controls ----------
@@ -322,6 +421,7 @@
         el('b', { text: usd(r.implied_value_usd) }),
         el('span', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(2, Math.round((r.implied_value_usd / top) * 100)) + '%' }))
       )),
+      el('td', { class: 'num netc', title: 'Net per hour, once the farm costs and the hours are counted', text: perHour(netOf(r)) }),
       el('td', null, el('span', { class: 'chip' + (r.value_source === 'category' ? ' on' : ''), text: String(r.value_source) }))
     );
     return tr;
@@ -333,7 +433,7 @@
     list.forEach(function (r) { if (r.implied_value_usd > top) top = r.implied_value_usd; });
     tbody.textContent = '';
     if (!list.length) {
-      tbody.appendChild(el('tr', null, el('td', { colspan: '9' }, el('div', { class: 'empty' },
+      tbody.appendChild(el('tr', null, el('td', { colspan: '10' }, el('div', { class: 'empty' },
         el('h3', { text: 'Nothing matches those filters' }),
         el('p', { text: 'Clear the search, pick another category or chain, or widen the valuation basis to see the board again.' }),
         el('button', { class: 'btn solid', type: 'button', text: 'Clear filters', onclick: function () {
@@ -422,6 +522,8 @@
     }
     try {
       drawerBody.appendChild(numbers(row));
+      var econ = economics(row);
+      if (econ) drawerBody.appendChild(econ);
       drawerBody.appendChild(plan(row));
     } catch (err) {
       drawerBody.appendChild(el('p', { class: 'note-line', text: 'Detail unavailable: ' + (err && err.message ? err.message : String(err)) }));
@@ -458,10 +560,28 @@
         kvRow('Listed since', row.listed_at || 'not recorded'),
         kvRow('Est. token FDV', exact(row.fdv_usd) + (row.clamped ? ' · clamped to the peer band' : '')),
         kvRow('Launch odds', odds(row.odds)),
-        kvRow('Implied value', exact(row.implied_value_usd))
+        kvRow('Implied value', exact(row.implied_value_usd)),
+        row.band_p25_usd === null || row.band_p25_usd === undefined ? null : kvRow('Peer band, 25th percentile', exact(row.band_p25_usd))
       ),
       el('p', { class: 'sub', text: basisText(row) + (row.benchmark_usd === null || row.benchmark_usd === undefined ? '' : ' Peer benchmark: ' + exact(row.benchmark_usd) + ' of market cap, scaled by TVL.') }),
       arithmetic
+    );
+  }
+  function economics(row) {
+    var net = netOf(row);
+    var cost = costOf(row);
+    var hrs = hoursOf(row);
+    if (net === undefined && cost === undefined && hrs === undefined) return null;
+    return el('section', { class: 'detail-section econ' },
+      el('h3', { text: 'What the farm pays, per hour' }),
+      el('dl', { class: 'kv' },
+        kvRow('Cost to farm', cost === undefined ? '—' : typeof cost === 'number' ? exact(cost) : String(cost)),
+        kvRow('Time to farm', hours(hrs)),
+        kvRow('Net per hour', perHour(net))
+      ),
+      net === undefined
+        ? el('p', { class: 'sub', text: 'This snapshot records cost and time per step, not one hourly figure yet.' })
+        : el('p', { class: 'sub', text: (M.farm_basis ? M.farm_basis + '. ' : '') + 'A rate net of gas and the hours the plan costs, before any token is issued, not a payout.' })
     );
   }
   function plan(row) {
@@ -494,6 +614,8 @@
     el('span', { class: 'hint', text: 'Every column sorts. Click a row for its arithmetic and farm plan.' })
   ));
   root.appendChild(controls());
+  var strip = integrityStrip();
+  if (strip) root.appendChild(strip);
   buildHead();
   table.appendChild(thead);
   table.appendChild(tbody);

@@ -154,6 +154,10 @@ export interface RadarRow {
   maturity_multiplier: number;
   token_status: 'pre-token' | 'traded';
   selection_multiplier: number;
+  cost_usd: number;
+  time_minutes: number;
+  band_p25_usd: number;
+  net_per_hour_usd: number;
   farm_steps: FarmStep[];
 }
 
@@ -182,6 +186,8 @@ export interface Method {
   r2_holdout: number;
   brier: number;
   brier_prior: number;
+  walk_forward_multiple: number | null;
+  farm_basis: string;
   as_of: string;
   exclusions: string[];
 }
@@ -468,6 +474,40 @@ export function boardSteps(p: SnapshotProtocol, age: number | null): string[] {
   });
 }
 
+/** The stake the farm basis assumes: 2% of the implied value, and a full day of holding on top of the plan. */
+export const FARM_BASIS = "net spooled off the band's p25 implied value, not the row's own: net = (band p25 × 0.02 − gas) / (minutes/60 + 24)";
+
+/** Dollars named by a farm plan's cost strings, counting gas only: capital that stays locked is not a cost. */
+export function costUsd(steps: FarmStep[]): number {
+  let total = 0;
+  for (const step of steps) {
+    const text = step.cost.replace(/\$[\d,]+ of capital/gi, ' ').replace(/the \$[\d,]+ stays locked[^.;]*/gi, ' ');
+    for (const match of text.matchAll(/\$([\d,]+(?:\.\d+)?)/g)) total += Number(match[1]!.replace(/,/g, ''));
+  }
+  return round2(total);
+}
+
+/** Minutes named by a farm plan's time strings, holding periods included. */
+export function timeMinutes(steps: FarmStep[]): number {
+  let total = 0;
+  for (const step of steps) {
+    for (const match of step.time.matchAll(/(\d+(?:\.\d+)?)\s*(day|days|hour|hours|minute|minutes|min|week|weeks)/gi)) {
+      const amount = Number(match[1]);
+      const unit = match[2]!.toLowerCase();
+      if (unit.startsWith('day')) total += amount * 1440;
+      else if (unit.startsWith('hour')) total += amount * 60;
+      else if (unit.startsWith('week')) total += amount * 10080;
+      else total += amount;
+    }
+  }
+  return round2(total);
+}
+
+/** Net dollars per hour of a farm, on the fixed 2% basis: rewards minus gas, over the plan's hours plus a day. */
+export function netPerHour(implied: number, cost: number, minutes: number): number {
+  return round2((implied * 0.02 - cost) / (minutes / 60 + 24));
+}
+
 /** One scored row before ranking. */
 interface Scored {
   p: SnapshotProtocol;
@@ -702,8 +742,8 @@ function solve(matrix: number[][], vector: number[]): number[] | null {
 }
 
 /** R² of a three-feature fit of log(mcap) on log(TVL) and growth, split by sha order. */
-function regressionScores(traded: SnapshotProtocol[]): { train: number; holdout: number } {
-  if (traded.length < 20) return { train: 0, holdout: 0 };
+function regressionScores(traded: SnapshotProtocol[]): { train: number; holdout: number; multiple: number | null } {
+  if (traded.length < 20) return { train: 0, holdout: 0, multiple: null };
   const sorted = [...traded].sort((a, b) => bySlugOrder(sha(a.slug), sha(b.slug)));
   const cut = Math.max(5, Math.floor(sorted.length * 0.2));
   const hold = sorted.slice(0, cut);
@@ -722,7 +762,7 @@ function regressionScores(traded: SnapshotProtocol[]): { train: number; holdout:
     }
   }
   const beta = solve(xtx, xty);
-  if (beta === null) return { train: 0, holdout: 0 };
+  if (beta === null) return { train: 0, holdout: 0, multiple: null };
   const r2 = (rows: SnapshotProtocol[]): number => {
     if (rows.length < 2) return 0;
     const mean = rows.reduce((sum, p) => sum + target(p), 0) / rows.length;
@@ -737,7 +777,29 @@ function regressionScores(traded: SnapshotProtocol[]): { train: number; holdout:
     }
     return sst === 0 ? 0 : 1 - sse / sst;
   };
-  return { train: round4(r2(train)), holdout: round4(r2(hold)) };
+  return { train: round4(r2(train)), holdout: round4(r2(hold)), multiple: walkForward(beta, features, hold) };
+}
+
+/** Median predicted value over median actual value on the holdout; null when it cannot be read. */
+function walkForward(beta: number[], features: (p: SnapshotProtocol) => number[], hold: SnapshotProtocol[]): number | null {
+  const predicted: number[] = [];
+  const actual: number[] = [];
+  for (const p of hold) {
+    const x = features(p);
+    let logValue = 0;
+    for (let i = 0; i < beta.length; i += 1) logValue += beta[i]! * x[i]!;
+    if (Number.isFinite(logValue)) predicted.push(Math.exp(logValue));
+    const cap = Number(p.mcap_usd);
+    if (Number.isFinite(cap) && cap > 0) actual.push(cap);
+  }
+  if (predicted.length < 2 || actual.length < 2) return null;
+  const mid = (values: number[]): number => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const half = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 0 ? (sorted[half - 1]! + sorted[half]!) / 2 : sorted[half]!;
+  };
+  const ratio = mid(predicted) / mid(actual);
+  return Number.isFinite(ratio) ? round4(ratio) : null;
 }
 
 /** Brier score of a logistic launch fit over traded protocols (1) and watchlist pre-token ones (0). */
@@ -777,8 +839,25 @@ function brierScores(snapshot: Snapshot): { brier: number; prior: number; priorR
   return { brier: round4(brier / rows.length), prior: round4(brierPrior / rows.length), priorRate: round4(rate) };
 }
 
-/** A board row's dashboard form, with the farm plan kept structured. */
-export function radarRow(row: BoardRow): RadarRow {
+/** A board row's dashboard form, with the farm plan kept structured. `bandP25` is the band's low implied value. */
+export function radarRow(row: BoardRow, bandP25: number): RadarRow {
+  const steps = farmSteps(
+    {
+      slug: row.slug,
+      name: row.name,
+      category: row.category,
+      chains: row.chains,
+      tvl_usd: row.tvl_usd,
+      change_7d: row.change_7d,
+      mcap_usd: row.mcap_usd,
+      listed_at: row.listed_at,
+      gecko_id: row.gecko_id,
+      symbol: row.symbol,
+    },
+    row.age_days,
+  );
+  const cost = costUsd(steps);
+  const minutes = timeMinutes(steps);
   return {
     rank: row.rank,
     slug: row.slug,
@@ -801,22 +880,43 @@ export function radarRow(row: BoardRow): RadarRow {
     maturity_multiplier: row.maturity_multiplier,
     token_status: row.token_status,
     selection_multiplier: row.selection_multiplier,
-    farm_steps: farmSteps(
-      {
-        slug: row.slug,
-        name: row.name,
-        category: row.category,
-        chains: row.chains,
-        tvl_usd: row.tvl_usd,
-        change_7d: row.change_7d,
-        mcap_usd: row.mcap_usd,
-        listed_at: row.listed_at,
-        gecko_id: row.gecko_id,
-        symbol: row.symbol,
-      },
-      row.age_days,
-    ),
+    cost_usd: cost,
+    time_minutes: minutes,
+    band_p25_usd: bandP25,
+    net_per_hour_usd: netPerHour(bandP25, cost, minutes),
+    farm_steps: steps,
   };
+}
+
+/** The tier band a row was valued in: its own category, its sector, or the whole market. */
+function bandKey(row: BoardRow): string {
+  if (row.value_source === 'category') return `category:${row.category ?? 'unknown'}`;
+  if (row.value_source === 'sector') return `sector:${row.sector}`;
+  return 'global';
+}
+
+/** Linear-interpolated 25th percentile. */
+function p25(values: number[]): number {
+  if (values.length === 0) return 1;
+  const sorted = [...values].sort((a, b) => a - b);
+  const pos = 0.25 * (sorted.length - 1);
+  const low = Math.floor(pos);
+  const high = Math.ceil(pos);
+  return Math.round(sorted[low]! + (sorted[high]! - sorted[low]!) * (pos - low));
+}
+
+/** Each band's p25 implied value; a band with fewer than three rows borrows the whole board's p25. */
+function bandP25(board: BoardRow[]): Map<string, number> {
+  const all = p25(board.map((row) => row.implied_value_usd));
+  const groups = new Map<string, number[]>();
+  for (const row of board) {
+    const key = bandKey(row);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)?.push(row.implied_value_usd);
+  }
+  const out = new Map<string, number>();
+  for (const [key, values] of groups) out.set(key, values.length >= 3 ? p25(values) : all);
+  return out;
 }
 
 /** Everything the dashboard renders, from the snapshot. */
@@ -854,9 +954,12 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     r2_holdout: reg.holdout,
     brier: brier.brier,
     brier_prior: brier.prior,
+    walk_forward_multiple: reg.multiple,
+    farm_basis: FARM_BASIS,
     as_of: snapshot.as_of,
     exclusions,
   };
+  const bandOf = bandP25(board);
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -866,7 +969,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     board_size: board.length,
     early_size: board.filter((row) => !snapshot.watchlist.includes(row.slug)).length,
     live_size: live.length,
-    rows: board.map(radarRow),
+    rows: board.map((row) => radarRow(row, bandOf.get(bandKey(row)) ?? 1)),
     live,
     method,
   };

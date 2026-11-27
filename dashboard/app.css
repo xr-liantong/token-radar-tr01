@@ -126,7 +126,7 @@ thead th {
 thead th button {
   display: flex; align-items: center; gap: 5px; width: 100%;
   height: 38px; padding: 0 var(--s3); border: 0; background: none;
-  font: 500 10px/1 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--pencil);
+  font: 500 10.5px/1 var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--pencil);
 }
 thead th.num button { justify-content: flex-end; }
 thead th button:hover { color: var(--ink); }
@@ -221,3 +221,29 @@ thead th.num, td.num { text-align: right; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+
+/* ---------- the integrity strip, the blind-test labels, the hourly column ---------- */
+.note { margin: var(--s5) 0 20px; }
+.board-head { padding: 0 0 var(--s2); }
+.integrity {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2);
+  padding: var(--s3) 0; border-bottom: 1px solid var(--line-soft);
+}
+.integrity-tag {
+  font: 500 10px/1 var(--mono); letter-spacing: 0.16em; text-transform: uppercase;
+  color: var(--rust); padding-right: var(--s2);
+}
+.ifact {
+  display: inline-block; padding: 3px 7px;
+  border: 1px solid var(--line); background: var(--tint); border-radius: 2px;
+  font: 500 11.5px/1.45 var(--mono); font-variant-numeric: tabular-nums; color: var(--pencil);
+  white-space: nowrap;
+}
+.side-sub { color: var(--pencil); font-size: 12px; max-width: 34ch; }
+.stat dd { display: grid; justify-items: end; gap: 1px; }
+.stat dd .cap { font: 400 10.5px/1.35 var(--sans); letter-spacing: 0; color: var(--pencil); }
+tbody tr { height: 54px; }
+tbody td { height: 54px; padding-top: 0; padding-bottom: 0; }
+tbody td.netc { white-space: nowrap; font-weight: 500; }
+.detail-section.econ { border-left: 2px solid var(--rust); padding-left: var(--s3); }
