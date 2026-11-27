@@ -399,27 +399,34 @@
   function openDetail(slug) {
     var row = null;
     D.rows.forEach(function (r) { if (r.slug === slug) row = r; });
-    if (!row) return;
+    if (!row) { S.open = null; writeHash(); paint(); return; }
     S.open = slug;
     writeHash();
     drawerBody.textContent = '';
     drawerBody.appendChild(el('div', { class: 'drawer-head' },
       el('div', { class: 'proto' },
         el('span', { class: 'rank', text: 'Rank ' + row.rank + ' of ' + plain.format(D.board_size || D.rows.length) }),
-        el('h2', { text: row.name }),
+        el('h2', { text: row.name || row.slug }),
         el('span', { class: 'meta', text: (row.category || 'Uncategorised') + ' · ' + ((row.chains || []).join(', ') || 'chain unnamed') })
       ),
       el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', text: 'Close', onclick: function () { drawer.close(); } })
     ));
-    drawerBody.appendChild(numbers(row));
-    drawerBody.appendChild(plan(row));
-    if (typeof drawer.showModal === 'function') {
-      if (!drawer.open) drawer.showModal();
-    } else if (!drawer.open) {
-      drawer.setAttribute('open', '');
+    // The drawer opens before its body is built, so a bad field can never leave the reader with a dead click.
+    if (!drawer.open) {
+      try {
+        if (typeof drawer.showModal === 'function') drawer.showModal();
+        else drawer.setAttribute('open', '');
+      } catch (err) {
+        drawer.setAttribute('open', '');
+      }
     }
-    var trs = tbody.querySelectorAll('tr');
-    trs.forEach(function (t) { t.setAttribute('aria-selected', 'false'); });
+    try {
+      drawerBody.appendChild(numbers(row));
+      drawerBody.appendChild(plan(row));
+    } catch (err) {
+      drawerBody.appendChild(el('p', { class: 'note-line', text: 'Detail unavailable: ' + (err && err.message ? err.message : String(err)) }));
+      if (window.console && console.error) console.error('detail failed for ' + slug, err && err.stack ? err.stack : err);
+    }
     paint();
   }
 
